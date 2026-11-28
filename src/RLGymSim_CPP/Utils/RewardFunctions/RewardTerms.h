@@ -733,10 +733,16 @@ namespace RLGSC {
 		// Per-term, per-slot edge-trigger cache (the rising-edge terms' "last trigger" vector).
 		std::vector<std::vector<float>> lastEdge;
 
-		// Per-term debug accumulators: sum of the routed (weight * contrib) across all slots and all
-		// steps since the last reset, plus the number of steps. termCount is shared across terms.
-		std::vector<double> termSum;
-		long termCount = 0;
+		// Per-term debug accumulators that mirror the per-owner episode return (ownerEpRew), NOT the
+		// cross-slot sum. A term that pays +X/step to blue and -X/step to orange (antisymmetric in
+		// self-play) cancels to ~0 in a cross-slot sum but is exactly what drives the max-slot episode
+		// return the learner reports. So we track each term's PER-SLOT running return within the current
+		// episode (curSlotTermRet[term][slot]), and at episode end add the MAX over slots to
+		// termEpRetSum[term] and bump epCount. GetTermBreakdown then returns termEpRetSum/epCount, i.e.
+		// the same max-slot quantity as Average Episode Reward, decomposed per term.
+		std::vector<std::vector<double>> curSlotTermRet; // [term][slot] running return this episode
+		std::vector<double> termEpRetSum;                 // [term] sum of max-slot returns
+		long epCount = 0;                                  // completed episodes since last reset
 
 		ComposedReward(std::vector<RewardTerm*> terms, std::vector<MemberRewardSpec> members)
 			: terms(std::move(terms)), members(std::move(members)) {}
@@ -756,6 +762,9 @@ namespace RLGSC {
 				lastRaw[i] = std::move(raw);
 				lastEdge[i] = std::move(edge);
 			}
+			// New episode: zero the per-slot per-term running return so the max-slot flush at episode
+			// end reflects only this episode.
+			curSlotTermRet.assign(terms.size(), std::vector<double>(n, 0.0));
 		}
 
 		virtual std::vector<float> GetAllRewards(const GameState& state, const ActionSet& prevActions, bool final) override {
@@ -763,8 +772,10 @@ namespace RLGSC {
 			std::vector<float> routed(n, 0.0f);
 
 			// 1. Compute every term's raw per slot, take the delta/edge, route to slots whose owner selects it.
-			if (termSum.size() != terms.size()) termSum.assign(terms.size(), 0.0);
-			termCount++;
+			// routedTerm[i][j] keeps each term's per-slot routed scalar so the blend can be decomposed per
+			// term (the blend is linear, so summing the per-term blended values reproduces out[j] exactly).
+			std::vector<std::vector<float>> routedTerm(terms.size(), std::vector<float>(n, 0.0f));
+			if (curSlotTermRet.size() != terms.size()) curSlotTermRet.assign(terms.size(), std::vector<double>(n, 0.0));
 			for (size_t i = 0; i < terms.size(); i++) {
 				RewardTerm* t = terms[i];
 				for (int j = 0; j < n; j++) {
@@ -794,12 +805,14 @@ namespace RLGSC {
 					if (it != members[owner].termWeights.end()) {
 						float routedContrib = it->second * contrib;
 						routed[j] += routedContrib;
-						termSum[i] += routedContrib;
+						routedTerm[i][j] = routedContrib;
 					}
 				}
 			}
 
-			// 2. Blend at the explicit n_blue boundary (players are in blue-first order).
+			// 2. Blend at the explicit n_blue boundary (players are in blue-first order). The total blend
+			// produces out[j] (the reward the learner trains on); the per-term blend produces the debug
+			// decomposition. Both use the same team means so sum_i blendedTerm[i][j] == out[j].
 			int mid = 0;
 			for (int j = 0; j < n; j++)
 				if (state.players[j].team == Team::BLUE) mid++;
@@ -811,6 +824,17 @@ namespace RLGSC {
 			if (nb) bm /= (float)nb;
 			if (no) om /= (float)no;
 
+			// Per-term team means (mean over each team's slots of that term's routed scalar).
+			std::vector<float> bmTerm(terms.size(), 0.0f), omTerm(terms.size(), 0.0f);
+			for (size_t i = 0; i < terms.size(); i++) {
+				for (int j = 0; j < n; j++) {
+					if (j < mid) bmTerm[i] += routedTerm[i][j];
+					else         omTerm[i] += routedTerm[i][j];
+				}
+				if (nb) bmTerm[i] /= (float)nb;
+				if (no) omTerm[i] /= (float)no;
+			}
+
 			std::vector<float> out(n, 0.0f);
 			for (int j = 0; j < n; j++) {
 				int owner = (j < (int)state.slotOwners.size()) ? state.slotOwners[j] : 0;
@@ -820,6 +844,36 @@ namespace RLGSC {
 				float own = routed[j];
 				if (j < mid) out[j] = (1.0f - ts) * own + ts * bm - op * om;
 				else         out[j] = (1.0f - ts) * own + ts * om - op * bm;
+				// Accumulate this term's blended contribution into slot j's running episode return.
+				for (size_t i = 0; i < terms.size(); i++) {
+					float bt = (j < mid)
+						? (1.0f - ts) * routedTerm[i][j] + ts * bmTerm[i] - op * omTerm[i]
+						: (1.0f - ts) * routedTerm[i][j] + ts * omTerm[i] - op * bmTerm[i];
+					curSlotTermRet[i][j] += (double)bt;
+				}
+			}
+
+			// 3. On the terminal step, attribute the whole episode's per-term return to the single best
+			// slot -- the same slot ownerEpRew reports. ownerEpRew takes the max over the owner's slots of
+			// the CUMULATIVE blended return, which is exactly sum_i curSlotTermRet[i][j]. So pick best by
+			// that cumulative sum (not the final-step out[j]) so the per-term values sum to the reported
+			// Average Episode Reward. Then Reset() zeroes curSlotTermRet for the next episode.
+			if (final && n > 0) {
+				auto slotTotal = [&](int j) {
+					double s = 0.0;
+					for (size_t i = 0; i < terms.size(); i++) s += curSlotTermRet[i][j];
+					return s;
+				};
+				int best = 0;
+				double bestVal = slotTotal(0);
+				for (int j = 1; j < n; j++) {
+					double v = slotTotal(j);
+					if (v > bestVal) { bestVal = v; best = j; }
+				}
+				if ((int)termEpRetSum.size() != (int)terms.size()) termEpRetSum.assign(terms.size(), 0.0);
+				for (size_t i = 0; i < terms.size(); i++)
+					termEpRetSum[i] += curSlotTermRet[i][best];
+				epCount++;
 			}
 			return out;
 		}
@@ -827,16 +881,19 @@ namespace RLGSC {
 		// Zero the per-term debug accumulators (the driver calls this once per epoch so the breakdown
 		// reflects that epoch, not the whole run or just the last episode).
 		void ResetTermStats() {
-			std::fill(termSum.begin(), termSum.end(), 0.0);
-			termCount = 0;
+			std::fill(termEpRetSum.begin(), termEpRetSum.end(), 0.0);
+			epCount = 0;
+			for (auto& v : curSlotTermRet) std::fill(v.begin(), v.end(), 0.0);
 		}
 
-		// Mean routed contribution per step for each term (debug). termCount is the shared step count.
+		// Mean per-episode return for each term, attributed to the single best slot (the same slot
+		// Average Episode Reward reports). Summing these values reproduces the reported Average Episode
+		// Reward, so the breakdown directly answers "where did the episode reward come from?".
 		std::unordered_map<std::string, double> GetTermBreakdown() const {
 			std::unordered_map<std::string, double> out;
-			if (termCount <= 0) return out;
-			for (size_t i = 0; i < terms.size() && i < termSum.size(); i++)
-				out[terms[i]->name] = termSum[i] / (double)termCount;
+			if (epCount <= 0) return out;
+			for (size_t i = 0; i < terms.size() && i < termEpRetSum.size(); i++)
+				out[terms[i]->name] = termEpRetSum[i] / (double)epCount;
 			return out;
 		}
 
