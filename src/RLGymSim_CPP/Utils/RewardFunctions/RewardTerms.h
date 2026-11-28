@@ -60,19 +60,23 @@ namespace RLGSC {
 	};
 
 	// ============================================================================
-	// Term 0: GoalTerm - goal scored proximity
+	// Term 0: GoalTerm - goal scored (engine-verified)
 	// ============================================================================
 	class GoalTerm : public RewardTerm {
 	public:
-		// Sparse: raw is the (own - opponent) scoreline, so the per-slot delta is +1 only on the tick
-		// this player's team scores and -1 only on the tick it concedes, and 0 on every other tick.
-		// Mirrors the reference GoalTerm, which pays nothing unless the scoreline just changed.
-		GoalTerm() : RewardTerm("goal", true) {}
+		// Engine-verified goal: raw is the player's cumulative matchGoals, incremented ONLY by the
+		// engine's goal callback (a real ball-in-net event with a credited scorer) -- the SAME field the
+		// goals_for_mean metric reads. As a delta term it pays +1 on the tick this player scores and 0
+		// on every other tick. The previous port read state.scoreLine, which GameState increments on a
+		// loose ball-POSITION check (IsBallScored = |y| > threshold) that re-fires on every drill
+		// respawn, so the term paid ~30x per episode with zero real goals/touches (the goal-phase reward
+		// hack). Reading matchGoals makes the reward and the metric agree by construction: a drill that
+		// respawns a ball into the net region without a genuine touch scores nothing.
+		GoalTerm() : RewardTerm("goal", /*isDelta=*/true, /*isEdge=*/false) {}
 
 		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
 			static thread_local float raw[1] = { 0.0f };
-			raw[0] = (float)(state.scoreLine[(int)player.team]
-			                 - state.scoreLine[(int)RS_OPPOSITE_TEAM(player.team)]);
+			raw[0] = (float)player.matchGoals;
 			return raw;
 		}
 	};
