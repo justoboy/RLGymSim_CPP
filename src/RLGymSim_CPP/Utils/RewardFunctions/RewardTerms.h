@@ -23,12 +23,20 @@ namespace RLGSC {
 	public:
 		std::string name;
 		bool isDelta; // subtract previous tick's raw vector
+		bool isEdge;  // pay only on the rising edge of edgeTrigger() (sparse event terms)
 		float prevRaw = 0.0f;
 
-		RewardTerm(const std::string& name, bool isDelta = true)
-			: name(name), isDelta(isDelta) {}
+		RewardTerm(const std::string& name, bool isDelta = true, bool isEdge = false)
+			: name(name), isDelta(isDelta), isEdge(isEdge) {}
 
 		virtual float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) = 0;
+
+		// For edge terms: the boolean whose rising edge (<=0.5 -> >0.5) gates the payout. Defaults to
+		// the raw value itself; override to separate the trigger from the magnitude (e.g. flip_reset
+		// edges on flip *availability* while computeRaw returns the air+near-ball gated magnitude).
+		virtual float edgeTrigger(const PlayerData& player, const GameState& state, const Action& prevAction) {
+			return computeRaw(player, state, prevAction)[0];
+		}
 
 		virtual float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) {
 			float* r = computeRaw(player, state, prevAction);
@@ -56,23 +64,16 @@ namespace RLGSC {
 	// ============================================================================
 	class GoalTerm : public RewardTerm {
 	public:
-		GoalTerm() : RewardTerm("goal", false) {}
+		// Sparse: raw is the (own - opponent) scoreline, so the per-slot delta is +1 only on the tick
+		// this player's team scores and -1 only on the tick it concedes, and 0 on every other tick.
+		// Mirrors the reference GoalTerm, which pays nothing unless the scoreline just changed.
+		GoalTerm() : RewardTerm("goal", true) {}
 
 		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
 			static thread_local float raw[1] = { 0.0f };
-			if (player.team == RS_TEAM_FROM_Y(state.ballState.pos.y)) {
-				// On the team that scored
-				float distToGoal = fabs(state.ballState.pos.y) - RLConst::SOCCAR_GOAL_SCORE_BASE_THRESHOLD_Y / 2.0f;
-				raw[0] = (distToGoal < 0) ? 1.0f : exp(-distToGoal / 500.0f);
-			} else {
-				raw[0] = 0.0f;
-			}
+			raw[0] = (float)(state.scoreLine[(int)player.team]
+			                 - state.scoreLine[(int)RS_OPPOSITE_TEAM(player.team)]);
 			return raw;
-		}
-
-		float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) override {
-			float* r = computeRaw(player, state, prevAction);
-			return isDelta ? (r[0] - prevRaw) : r[0];
 		}
 	};
 
@@ -175,17 +176,15 @@ namespace RLGSC {
 	// ============================================================================
 	class BoostTerm : public RewardTerm {
 	public:
-		BoostTerm() : RewardTerm("boost", false) {}
+		// Boost GAIN/LOSS, not boost held: raw is sqrt(boost) so the per-slot delta rewards picking
+		// up boost and penalises burning it, mirroring the reference BoostTerm (which deltas
+		// sqrt(clip(boost,0,100)/100)). Paying boostFraction every step would be farmable by idling.
+		BoostTerm() : RewardTerm("boost", true) {}
 
 		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
 			static thread_local float raw[1] = { 0.0f };
-			raw[0] = player.boostFraction;
+			raw[0] = sqrtf(clamp(player.boostFraction, 0.0f, 1.0f));
 			return raw;
-		}
-
-		float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) override {
-			float* r = computeRaw(player, state, prevAction);
-			return isDelta ? (r[0] - prevRaw) : r[0];
 		}
 	};
 
@@ -194,17 +193,15 @@ namespace RLGSC {
 	// ============================================================================
 	class DemoTerm : public RewardTerm {
 	public:
-		DemoTerm() : RewardTerm("demo", false) {}
+		// Sparse: raw is the cumulative demos-dealt counter, so the per-slot delta is +1 only on the
+		// tick this player demos an opponent and 0 otherwise. The old (matchDemos>0) form paid every
+		// step once a single demo had been dealt, which is farmable.
+		DemoTerm() : RewardTerm("demo", true) {}
 
 		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
 			static thread_local float raw[1] = { 0.0f };
-			raw[0] = (player.matchDemos > 0) ? 1.0f : 0.0f;
+			raw[0] = (float)player.matchDemos;
 			return raw;
-		}
-
-		float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) override {
-			float* r = computeRaw(player, state, prevAction);
-			return isDelta ? (r[0] - prevRaw) : r[0];
 		}
 	};
 
@@ -276,25 +273,54 @@ namespace RLGSC {
 	};
 
 	// ============================================================================
-	// Term 10: FlipResetTerm - flip reset reward
+	// Term 9b: TouchAccelTerm - touch acceleration (ball speed on touch)
 	// ============================================================================
-	class FlipResetTerm : public RewardTerm {
+	class TouchAccelTerm : public RewardTerm {
 	public:
-		FlipResetTerm() : RewardTerm("flip_reset", false) {}
+		// Only pays on the tick the player touches the ball, scaled by how fast the ball is travelling
+		// right after the touch. This is the term that rewards actually striking the ball (the touch
+		// drill's core signal); it was missing from the registry, so the touch drill had no touch
+		// incentive at all. Mirrors the reference TouchAccelTerm (gated on ball_touches > 0).
+		TouchAccelTerm() : RewardTerm("touch_accel", false) {}
 
 		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
 			static thread_local float raw[1] = { 0.0f };
-			if (player.hasFlip && !player.carState.hasFlipped) {
-				raw[0] = 1.0f;
+			if (player.ballTouchedTick) {
+				float ballSpeed = state.ballState.vel.Length();
+				raw[0] = clamp(ballSpeed / RLConst::CAR_MAX_SPEED, 0.0f, 1.0f);
 			} else {
 				raw[0] = 0.0f;
 			}
 			return raw;
 		}
+	};
 
-		float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) override {
-			float* r = computeRaw(player, state, prevAction);
-			return isDelta ? (r[0] - prevRaw) : r[0];
+	// ============================================================================
+	// Term 10: FlipResetTerm - flip reset reward
+	// ============================================================================
+	class FlipResetTerm : public RewardTerm {
+	public:
+		// Sparse: pays on the tick the car's flip becomes AVAILABLE again (rising edge of hasFlip)
+		// while the car is airborne, close to the ball, and roofed toward it -- i.e. a flip *reset*
+		// off a mid-air ball touch, NOT the act of flipping. The old form paid every step a flip was
+		// merely available, which is farmable by idling on the ground.
+		FlipResetTerm() : RewardTerm("flip_reset", false, true) {}
+
+		// Trigger = flip availability (its rising edge is the reset event).
+		float edgeTrigger(const PlayerData& player, const GameState& state, const Action& prevAction) override {
+			return player.hasFlip ? 1.0f : 0.0f;
+		}
+
+		// Magnitude = 1 only when the reset happened off an airborne, ball-aligned touch.
+		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
+			static thread_local float raw[1] = { 0.0f };
+			Vec toBall = state.ballState.pos - player.carState.pos;
+			float dist = toBall.Length();
+			bool inAir = player.carState.pos.z > 3.0f * CommonValues::BALL_RADIUS;
+			bool nearBall = dist < 2.0f * CommonValues::BALL_RADIUS;
+			bool roofAligned = nearBall && (toBall.Normalized().Dot(player.carState.rotMat.up * -1.0f) > 0.9f);
+			raw[0] = (inAir && nearBall && roofAligned) ? 1.0f : 0.0f;
+			return raw;
 		}
 	};
 
@@ -351,19 +377,38 @@ namespace RLGSC {
 	// ============================================================================
 	class ChallengeWinTerm : public RewardTerm {
 	public:
-		ChallengeWinTerm() : RewardTerm("challenge_win", false) {}
+		// Sparse: pays on the rising edge of a CONTESTED duel (cars from BOTH teams inside the ball's
+		// control radius at once). The winner is the team the ball is driven toward; magnitude is how
+		// decisively it travels that way. The old form paid every step while merely leading on the
+		// scoreboard, which is farmable by scoring once and parking.
+		ChallengeWinTerm() : RewardTerm("challenge_win", false, true) {}
+
+		float edgeTrigger(const PlayerData& player, const GameState& state, const Action& prevAction) override {
+			return IsContested(state) ? 1.0f : 0.0f;
+		}
 
 		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
 			static thread_local float raw[1] = { 0.0f };
-			int myScore = state.scoreLine[(int)player.team];
-			int oppScore = state.scoreLine[(int)RS_OPPOSITE_TEAM(player.team)];
-			raw[0] = (myScore > oppScore) ? 1.0f : 0.0f;
+			raw[0] = 0.0f;
+			if (!IsContested(state)) return raw;
+			// Ball travelling +y (toward orange's net) => blue won the duel; -y => orange won.
+			Team winner = state.ballState.vel.y > 0.0f ? Team::BLUE : Team::ORANGE;
+			if (player.team == winner)
+				raw[0] = clamp(fabs(state.ballState.vel.y) / RLConst::CAR_MAX_SPEED, 0.0f, 1.0f);
 			return raw;
 		}
 
-		float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) override {
-			float* r = computeRaw(player, state, prevAction);
-			return isDelta ? (r[0] - prevRaw) : r[0];
+	private:
+		static bool IsContested(const GameState& state) {
+			const float cr = 2.0f * CommonValues::BALL_RADIUS;
+			bool blueIn = false, orangeIn = false;
+			for (const auto& p : state.players) {
+				if ((p.carState.pos - state.ballState.pos).Length() < cr) {
+					if (p.team == Team::BLUE) blueIn = true;
+					else orangeIn = true;
+				}
+			}
+			return blueIn && orangeIn;
 		}
 	};
 
@@ -629,6 +674,7 @@ namespace RLGSC {
 				{"ang_vel", []() { return new AngVelTerm(); }},
 				{"grass", []() { return new GrassTerm(); }},
 				{"touch_height", []() { return new TouchHeightTerm(); }},
+				{"touch_accel", []() { return new TouchAccelTerm(); }},
 				{"flip_reset", []() { return new FlipResetTerm(); }},
 				{"control_touch", []() { return new ControlTouchTerm(); }},
 				{"long_range_goal", []() { return new LongRangeGoalTerm(); }},
@@ -684,6 +730,14 @@ namespace RLGSC {
 		// Per-term, per-slot raw cache (the delta-term "last raw" vector). Parallel to `terms`.
 		std::vector<std::vector<float>> lastRaw;
 
+		// Per-term, per-slot edge-trigger cache (the rising-edge terms' "last trigger" vector).
+		std::vector<std::vector<float>> lastEdge;
+
+		// Per-term debug accumulators: sum of the routed (weight * contrib) across all slots and all
+		// steps since the last reset, plus the number of steps. termCount is shared across terms.
+		std::vector<double> termSum;
+		long termCount = 0;
+
 		ComposedReward(std::vector<RewardTerm*> terms, std::vector<MemberRewardSpec> members)
 			: terms(std::move(terms)), members(std::move(members)) {}
 
@@ -692,11 +746,15 @@ namespace RLGSC {
 			// Seed each term's per-slot raw cache to the initial frame so the first step's delta is 0.
 			int n = (int)initialState.players.size();
 			lastRaw.assign(terms.size(), std::vector<float>());
+			lastEdge.assign(terms.size(), std::vector<float>());
 			for (size_t i = 0; i < terms.size(); i++) {
-				std::vector<float> raw(n, 0.0f);
-				for (int j = 0; j < n; j++)
+				std::vector<float> raw(n, 0.0f), edge(n, 0.0f);
+				for (int j = 0; j < n; j++) {
 					raw[j] = terms[i]->computeRaw(initialState.players[j], initialState, Action{})[0];
+					edge[j] = terms[i]->edgeTrigger(initialState.players[j], initialState, Action{});
+				}
 				lastRaw[i] = std::move(raw);
+				lastEdge[i] = std::move(edge);
 			}
 		}
 
@@ -704,13 +762,23 @@ namespace RLGSC {
 			int n = (int)state.players.size();
 			std::vector<float> routed(n, 0.0f);
 
-			// 1. Compute every term's raw per slot, take the delta, route to slots whose owner selects it.
+			// 1. Compute every term's raw per slot, take the delta/edge, route to slots whose owner selects it.
+			if (termSum.size() != terms.size()) termSum.assign(terms.size(), 0.0);
+			termCount++;
 			for (size_t i = 0; i < terms.size(); i++) {
 				RewardTerm* t = terms[i];
 				for (int j = 0; j < n; j++) {
 					float raw = t->computeRaw(state.players[j], state, prevActions[j])[0];
 					float contrib;
-					if (t->isDelta) {
+					if (t->isEdge) {
+						float trig = t->edgeTrigger(state.players[j], state, prevActions[j]);
+						float prev = (i < lastEdge.size() && j < (int)lastEdge[i].size()) ? lastEdge[i][j] : 0.0f;
+						contrib = (trig > 0.5f && prev <= 0.5f) ? raw : 0.0f;
+						if (i < lastEdge.size()) {
+							if ((int)lastEdge[i].size() <= j) lastEdge[i].resize(n, 0.0f);
+							lastEdge[i][j] = trig;
+						}
+					} else if (t->isDelta) {
 						float prev = (i < lastRaw.size() && j < (int)lastRaw[i].size()) ? lastRaw[i][j] : 0.0f;
 						contrib = raw - prev;
 						if (i < lastRaw.size()) {
@@ -723,8 +791,11 @@ namespace RLGSC {
 					int owner = (j < (int)state.slotOwners.size()) ? state.slotOwners[j] : 0;
 					if (owner < 0 || owner >= (int)members.size()) owner = 0;
 					auto it = members[owner].termWeights.find(t->name);
-					if (it != members[owner].termWeights.end())
-						routed[j] += it->second * contrib;
+					if (it != members[owner].termWeights.end()) {
+						float routedContrib = it->second * contrib;
+						routed[j] += routedContrib;
+						termSum[i] += routedContrib;
+					}
 				}
 			}
 
@@ -750,6 +821,22 @@ namespace RLGSC {
 				if (j < mid) out[j] = (1.0f - ts) * own + ts * bm - op * om;
 				else         out[j] = (1.0f - ts) * own + ts * om - op * bm;
 			}
+			return out;
+		}
+
+		// Zero the per-term debug accumulators (the driver calls this once per epoch so the breakdown
+		// reflects that epoch, not the whole run or just the last episode).
+		void ResetTermStats() {
+			std::fill(termSum.begin(), termSum.end(), 0.0);
+			termCount = 0;
+		}
+
+		// Mean routed contribution per step for each term (debug). termCount is the shared step count.
+		std::unordered_map<std::string, double> GetTermBreakdown() const {
+			std::unordered_map<std::string, double> out;
+			if (termCount <= 0) return out;
+			for (size_t i = 0; i < terms.size() && i < termSum.size(); i++)
+				out[terms[i]->name] = termSum[i] / (double)termCount;
 			return out;
 		}
 
