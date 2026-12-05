@@ -1,5 +1,6 @@
 #pragma once
 #include "Envs/Match.h"
+#include "Utils/DashDetector/DashDetector.h"
 
 namespace RLGSC {
 	class Gym {
@@ -10,6 +11,7 @@ namespace RLGSC {
 		// are globally cached, so rebuilding per episode is bounded.
 		Arena* arena = nullptr;
 		GameEventTracker eventTracker; // persistent across arena rebuilds; shot/goal/save callbacks live here
+		DashDetector dashDetector;     // tick-accurate dash (wave/zap/myth/patch) detector, sampled in Step
 		Match* match;
 		int tickSkip;
 		GameState prevState;

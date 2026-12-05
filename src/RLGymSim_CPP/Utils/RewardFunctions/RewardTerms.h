@@ -1,6 +1,7 @@
 #pragma once
 #include "RewardFunction.h"
 #include "../CommonValues.h"
+#include "../DashDetector/DashDetector.h"
 #include <cmath>
 #include <algorithm>
 #include <unordered_map>
@@ -588,6 +589,31 @@ namespace RLGSC {
 	};
 
 	// ============================================================================
+	// Dash terms: read the per-step dash event bits latched by the tick-accurate
+	// DashDetector (see Utils/DashDetector, PlayerData::dashBits). Each term fires a
+	// one-shot reward when its event bit is set during the step. They are non-delta
+	// (raw == the bit), so the routed contribution is the weight on the step the dash
+	// happened and zero otherwise.
+	// ============================================================================
+	class DashBitTerm : public RewardTerm {
+	public:
+		uint8_t bit;
+		DashBitTerm(const std::string& name, uint8_t bit)
+			: RewardTerm(name, false), bit(bit) {}
+
+		float* computeRaw(const PlayerData& player, const GameState& state, const Action& prevAction) override {
+			static thread_local float raw[1] = { 0.0f };
+			raw[0] = (player.dashBits & bit) ? 1.0f : 0.0f;
+			return raw;
+		}
+
+		float computeRawScalar(const PlayerData& player, const GameState& state, const Action& prevAction) override {
+			float* r = computeRaw(player, state, prevAction);
+			return isDelta ? (r[0] - prevRaw) : r[0];
+		}
+	};
+
+	// ============================================================================
 	// TERM_REGISTRY: all 24 terms
 	// ============================================================================
 	struct TermRegistry {
@@ -617,6 +643,11 @@ namespace RLGSC {
 				{"steal", []() { return new StealTerm(); }},
 				{"aerial", []() { return new AerialTerm(); }},
 				{"pass_chain", []() { return new PassChainTerm(); }},
+				{"dash_wave", []() { return new DashBitTerm("dash_wave", DASH_WAVE); }},
+				{"dash_ground_patch", []() { return new DashBitTerm("dash_ground_patch", DASH_GROUND_PATCH); }},
+				{"dash_zap", []() { return new DashBitTerm("dash_zap", DASH_ZAP); }},
+				{"dash_myth", []() { return new DashBitTerm("dash_myth", DASH_MYTH); }},
+				{"dash_wall", []() { return new DashBitTerm("dash_wall", DASH_WALL); }},
 			};
 		}
 	};

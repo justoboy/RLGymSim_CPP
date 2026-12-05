@@ -40,6 +40,10 @@ namespace RLGSC {
 		bool ballTouchedStep; // True if the player touched the ball during any of tick of the step
 		bool ballTouchedTick; // True if the player is touching the ball on the final tick of the step
 
+		// Dash-event bits latched over the current step by the tick-accurate DashDetector
+		// (see Utils/DashDetector). Bitwise OR of DashBits. Read by the dash reward terms.
+		uint8_t dashBits = 0;
+
 		// --- Custom features (SPIKE_RUSH / GRIDIRON) ---
 		PlayerBallAttachInfo ballAttach{};  // Ball attach state for this player
 

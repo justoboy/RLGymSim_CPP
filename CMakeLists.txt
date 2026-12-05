@@ -39,3 +39,8 @@ target_link_libraries(ParityGate RLGymSim_CPP)
 add_executable(EnvThroughput "src/EnvThroughput.cpp")
 set_target_properties(EnvThroughput PROPERTIES CXX_STANDARD 20)
 target_link_libraries(EnvThroughput RLGymSim_CPP)
+
+# DashDetector unit harness (synthetic tick sequences -> latched DashBits assertions)
+add_executable(DashProbe "src/DashProbe.cpp")
+set_target_properties(DashProbe PROPERTIES CXX_STANDARD 20)
+target_link_libraries(DashProbe RLGymSim_CPP)

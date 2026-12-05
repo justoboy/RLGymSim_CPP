@@ -65,6 +65,7 @@ namespace RLGSC {
 		match->EpisodeReset(resetState);
 		prevState = resetState;
 		eventTracker.ResetPersistentInfo();
+		dashDetector.Reset();
 
 		FList2 obs = match->BuildObservations(resetState);
 		return obs;
@@ -87,16 +88,31 @@ namespace RLGSC {
 			}
 
 			arena->Step(1);
+			for (Car* car : arena->GetCars())
+				dashDetector.SampleTick(car->id, car->GetState(), car->controls.jump);
 			if (arena->gameMode != GameMode::HEATSEEKER)
 				eventTracker.Update(arena); // callbacks mutate prevState.players counters
 			// Update prevState IN PLACE: players.resize() is a no-op at equal size and
 			// UpdateFromCar overwrites every physics field while preserving the counters,
 			// so in-place update is value-identical to the old copy-then-update path.
 			prevState.UpdateFromArena(arena);
-			arena->Step(tickSkip - 1);
+			// Step the remaining ticks ONE AT A TIME so the dash detector can sample the
+			// per-tick wheel-contact / flip state: a dash is a dodge cancelled against the
+			// ground within a few ticks, invisible to a once-per-step sampler. This is
+			// behaviorally identical to arena->Step(tickSkip - 1) (Arena::Step is a plain
+			// per-tick loop and nothing sets its stop flag during collection).
+			for (int t = 1; t < tickSkip; t++) {
+				arena->Step(1);
+				for (Car* car : arena->GetCars())
+					dashDetector.SampleTick(car->id, car->GetState(), car->controls.jump);
+			}
 			totalTicks += tickSkip;
 			totalSteps++;
 		}
+
+		// Latch this step's dash events onto each player for the reward terms to read.
+		for (auto& player : prevState.players)
+			player.dashBits = dashDetector.ReadAndClearBits(player.carId);
 
 		FList2 obs = match->BuildObservations(prevState);
 		bool done = match->IsDone(prevState);
