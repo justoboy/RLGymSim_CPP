@@ -130,6 +130,26 @@ namespace {
 		return s;
 	}
 
+	// A zap dash: a nose-DOWN all-4-wheel landing that is immediately ground-JUMPED
+	// (suspension rebound pops the front wheels up, back wheels stay down), which then
+	// chains straight into a forward wave dash. The ground-jump is NOT a flip.
+	std::vector<Tick> ZapDash(float velX) {
+		std::vector<Tick> s;
+		s.push_back(Grounded(velX));                       // approach, flat
+		s.push_back(Airborne(velX, -0.6f, 110, false));    // falling, nose down, no flip
+		bool all4[4] = { true, true, true, true };
+		s.push_back(Touch(all4, velX, -0.6f, false));      // all-4 nose-down touchdown
+		Tick pop = Grounded(velX); pop.jump = true;        // ground-JUMP edge (the pop)
+		s.push_back(pop);
+		const float P = 0.6f;                              // chain into a wave dash
+		s.push_back(Airborne(velX, P, 120, true));         // dodge fires (nose up)
+		s.push_back(Airborne(velX, P, 120, true));
+		bool backOnly[4] = { false, false, true, true };
+		s.push_back(Touch(backOnly, velX + 40, P, true));  // back-wheel touchdown
+		s.push_back(Grounded(velX + 40));                  // settle -> cancel
+		return s;
+	}
+
 } // namespace
 
 int main() {
@@ -164,22 +184,34 @@ int main() {
 		Check((bits & DASH_WAVE) == 0, "wall dash not plain wave");
 	}
 
-	// ---- Zap dash: nose-down landing + micro-jump, then a wave dash ----
+	// ---- Zap dash: nose-down all-4 landing -> ground-jump pop -> wave dash ----
 	{
 		DashDetector det;
-		// Step 1: a nose-down (front-only) landing tick with a jump press.
-		std::vector<Tick> s1;
-		s1.push_back(Airborne(500, -0.6f, 100, false));
-		bool frontOnly[4] = { true, true, false, false };
-		Tick nd = Touch(frontOnly, 500, -0.6f, false); nd.jump = true;
-		s1.push_back(nd); // 2 wheels -> !isOnGround, front-only, jump press
-		RunStep(det, s1);
-
-		// Step 2: chain into a forward wave dash.
-		uint8_t bits = RunStep(det, WaveDash(560));
+		uint8_t bits = RunStep(det, ZapDash(500));
 		printf("zap dash bits = 0x%02X\n", bits);
 		Check((bits & DASH_WAVE) != 0, "zap includes DASH_WAVE");
 		Check((bits & DASH_ZAP) != 0, "zap sets DASH_ZAP");
+	}
+
+	// ---- Negative: a lone wave dash (no preceding zap pop) is NOT a zap ----
+	{
+		DashDetector det;
+		uint8_t bits = RunStep(det, WaveDash(600));
+		printf("lone wave (no zap) bits = 0x%02X\n", bits);
+		Check((bits & DASH_WAVE) != 0, "lone wave sets DASH_WAVE");
+		Check((bits & DASH_ZAP) == 0, "lone wave does NOT set DASH_ZAP");
+	}
+
+	// ---- Negative: a ground patch chained into a wave dash is NOT a zap ----
+	// (The old model keyed zap off a ground patch; the corrected model requires the
+	//  nose-down all-4-wheel landing + ground-jump pop, which a ground patch lacks.)
+	{
+		DashDetector det;
+		RunStep(det, GroundPatch(500));
+		uint8_t bits = RunStep(det, WaveDash(560));
+		printf("ground-patch->wave bits = 0x%02X\n", bits);
+		Check((bits & DASH_WAVE) != 0, "ground-patch->wave still sets DASH_WAVE");
+		Check((bits & DASH_ZAP) == 0, "ground-patch->wave does NOT set DASH_ZAP");
 	}
 
 	// ---- Myth dash: 3 alternating single-side back-wheel dashes ----

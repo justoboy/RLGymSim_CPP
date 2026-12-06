@@ -44,3 +44,8 @@ target_link_libraries(EnvThroughput RLGymSim_CPP)
 add_executable(DashProbe "src/DashProbe.cpp")
 set_target_properties(DashProbe PROPERTIES CXX_STANDARD 20)
 target_link_libraries(DashProbe RLGymSim_CPP)
+
+# DashFeasibility: real-engine tick-window measurements for dash execution at 15 Hz
+add_executable(DashFeasibility "src/DashFeasibility.cpp")
+set_target_properties(DashFeasibility PROPERTIES CXX_STANDARD 20)
+target_link_libraries(DashFeasibility RLGymSim_CPP)
